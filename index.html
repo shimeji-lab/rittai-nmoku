@@ -1006,7 +1006,7 @@
 
       <button class="start-btn" id="startBtn">ゲームスタート</button>
       <div class="setup-warning" id="setupWarning"></div>
-      <div class="app-footer">v1.25 ／ © 2026 しめじ太郎</div>
+      <div class="app-footer"><span id="appVersion"></span> ／ © 2026 しめじ太郎</div>
     </div>
   </div>
 
@@ -1163,6 +1163,9 @@
 <script>
 (function(){
   "use strict";
+
+  const VERSION = 'v1.26.0';
+  document.getElementById('appVersion').textContent = VERSION;
 
   /* ============================================================
      色プリセット
@@ -1414,6 +1417,7 @@
      Three.js セットアップ
   ============================================================ */
   const wrap = document.getElementById('canvas-wrap');
+  const gameScreenEl = document.getElementById('gameScreen');
   let scene, camera, renderer, raycaster, mouse;
   let capMeshes = [];      // クリック判定・選択点滅: 柱上部の円盤キャップ（全モード共通）
   let pillarVisualMeshes = []; // 太い柱の見た目メッシュ（回転ドラッグ判定にも使う）
@@ -1513,8 +1517,11 @@
     window.addEventListener('resize', onResize);
     attachInteractions();
     initCursorDot();
+    // 操作されたら必ず描き直す
+    ['pointerdown','pointermove','pointerup','touchstart','touchmove','touchend','wheel','click','keydown'].forEach(n=> window.addEventListener(n, wake, {capture:true, passive:true}));
+    document.addEventListener('visibilitychange', wake);
+    renderer.domElement.addEventListener('webglcontextrestored', wake);
     animate();
-    tickPulses();
   }
 
   function initCursorDot(){
@@ -1548,6 +1555,7 @@
   }
 
   function rebuildBoardVisuals(){
+    wake();
     // 既存グループを破棄して再構築（サイズ変更対応）
     if(columnHighlightMesh){
       scene.remove(columnHighlightMesh);
@@ -1837,6 +1845,7 @@
 
   // 柱(x,z)に玉が積まれているかどうかに応じて、その柱の影の濃さを更新する
   function updateShadow(x, z){
+    wake();
     const disk = shadowMeshes[x] && shadowMeshes[x][z];
     if(!disk) return;
     disk.material.opacity = (heights[x][z] > 0) ? 0.6 : 0; // より濃く
@@ -1914,6 +1923,7 @@
 
   // 表示モード切替時に、置いてある玉の形を作り直す
   function refreshPieceGeometries(){
+    wake();
     for(let x=0;x<SIZE;x++)
       for(let z=0;z<SIZE;z++)
         for(let y=0;y<SIZE;y++){
@@ -1959,6 +1969,7 @@
   let userHasZoomed = false; // ユーザーが手動でズーム操作したか（自動フィットを上書きしないため）
 
   function onResize(){
+    wake();
     const w = wrap.clientWidth, h = wrap.clientHeight;
     if(w === 0 || h === 0) return;
     camera.aspect = w/h;
@@ -1990,6 +2001,7 @@
     dist = initialDist; // 即座に反映（アニメ補間を待たない）
     userHasZoomed = false;
     updateCameraFromOrbit();
+    renderer.render(scene, camera); // 大きさを変えるとcanvasが一度消えるので、すぐ描き直す（一瞬の黒い画面を防ぐ）
   }
 
   /* ---------- 回転・ズーム操作（ドラッグ中は指に直接追従、離した瞬間だけ慣性） ---------- */
@@ -2041,15 +2053,16 @@
   }
 
   // 毎フレーム呼ばれる: ドラッグ中でなければ慣性で回転を減衰させつつ継続、ズームだけ目標値に滑らかに近づける
-  function tickCameraEase(){
+  function tickCameraEase(k){
     if(!isDragging && (Math.abs(dragVelX) > 0.0002 || Math.abs(dragVelY) > 0.0002)){
-      rotY -= dragVelX;
-      rotX += dragVelY;
+      rotY -= dragVelX * k;
+      rotX += dragVelY * k;
       rotX = Math.max(getRotXMin(), Math.min(ROT_X_MAX, rotX));
-      dragVelX *= 0.93;
-      dragVelY *= 0.93;
+      const keep = (k === 1) ? 0.93 : Math.pow(0.93, k);
+      dragVelX *= keep;
+      dragVelY *= keep;
     }
-    dist += (targetDist - dist) * 0.18;
+    dist += (targetDist - dist) * (k === 1 ? 0.18 : 1 - Math.pow(0.82, k));
     rotX = Math.max(getRotXMin(), Math.min(ROT_X_MAX, rotX)); // distが変化するため下限も追従させる
     updateCameraFromOrbit();
   }
@@ -2068,6 +2081,7 @@
   }
 
   function applyPillarViewMode(){
+    wake();
     const wireMode = (pillarViewMode === 1); // 1=線のみ
     const showSolid = !wireMode;             // 棒ありのとき柱・輪郭線を表示
 
@@ -2238,14 +2252,42 @@
     updateCameraFromOrbit();
   }
 
-  function animate(){
+  /* ---------- 描画の間引き ----------
+     盤面が止まっている間は描かない（電池の節約）。描くのは次のとき:
+     カメラが動いた／玉が落ちている／点滅するもの（選択中の柱・勝利の列）や波紋がある／wake() から0.3秒の間。
+     画面の中身を変える処理を足すときは wake() を呼ぶこと。 */
+  let drawUntil = 0;
+  let lastFrameAt = 0;
+  let wasShown = false;
+  const lastCam = [];
+  function wake(){ drawUntil = performance.now() + 300; }
+
+  // 前に描いたときからカメラが動いたか
+  function cameraMoved(){
+    const p = camera.position, now = [p.x, p.y, p.z, camera.aspect];
+    if(now.every((v,i)=> v === lastCam[i])) return false;
+    now.forEach((v,i)=>{ lastCam[i] = v; });
+    return true;
+  }
+
+  // 前のコマからの経過時間を「1/60秒の何個分か」で返す。画面の書き換えが60回でも120回でも同じ速さで動かすため
+  function frameScale(t){
+    const raw = (t && lastFrameAt) ? (t - lastFrameAt) * 60 / 1000 : 1;
+    lastFrameAt = t || 0;
+    return Math.abs(raw - 1) < 0.15 ? 1 : Math.min(raw, 3);
+  }
+
+  function animate(t){
     requestAnimationFrame(animate);
-    tickCameraEase();
+    const k = frameScale(t);
+    tickCameraEase(k);
     let stillFalling = false;
+    let moving = false;
     pieceGroup.children.forEach(mesh=>{
       if(mesh.userData.falling){
-        mesh.userData.vy -= 0.012; // 重力（ゆるやかに）
-        mesh.position.y += mesh.userData.vy;
+        moving = true;
+        mesh.userData.vy -= 0.012 * k; // 重力（ゆるやかに）
+        mesh.position.y += mesh.userData.vy * k;
         if(mesh.position.y <= mesh.userData.targetY){
           mesh.position.y = mesh.userData.targetY;
           mesh.userData.falling = false;
@@ -2268,6 +2310,16 @@
         setTimeout(()=> evaluateAfterLanding(), 220);
       }
     }
+    const shown = gameScreenEl.classList.contains('show');
+    if(shown && !wasShown) wake();
+    wasShown = shown;
+    const blinking = !!selectedColumn || !!ghostMesh || winPieces.length>0 || winLineGroup.children.length>0 || pulseMeshes.length>0;
+    const camMoved = cameraMoved();
+    if(shown && (moving || blinking || camMoved || performance.now() < drawUntil)) drawFrame();
+    tickPulses(k);
+  }
+
+  function drawFrame(){
     if(winLineGroup.children.length>0){
       const t = performance.now()*0.003;
       winLineGroup.children.forEach(c=>{
@@ -2312,7 +2364,7 @@
       ghostMesh.material.opacity = 0.4 + (Math.sin(t)*0.5 + 0.5) * 0.4; // 0.4〜0.8で明滅
       ghostMesh.material.emissiveIntensity = 0.2 + (Math.sin(t)*0.5+0.5)*0.4;
     }
-    if(renderer) renderer.render(scene, camera);
+    renderer.render(scene, camera);
   }
 
   function spawnLandingPulse(pos, color){
@@ -2325,9 +2377,11 @@
     scene.add(ring);
     pulseMeshes.push(ring);
   }
-  function tickPulses(){
+  function tickPulses(k){
+    if(pulseMeshes.length === 0) return;
+    wake(); // 消えた後の1コマも描く
     pulseMeshes = pulseMeshes.filter(ring=>{
-      ring.userData.age += 0.04;
+      ring.userData.age += 0.04 * k;
       const s = 1 + ring.userData.age*6;
       ring.scale.set(s,s,s);
       ring.material.opacity = Math.max(0, 0.7 - ring.userData.age);
@@ -2339,11 +2393,11 @@
       }
       return true;
     });
-    requestAnimationFrame(tickPulses);
   }
 
   const WIN_OUTLINE_COLOR = 0xE8B23D; // 勝利玉の縁の色（金）
   function drawWinLine(line, player){
+    wake();
     const color = playerHexColor(player);
     const points = line.map(([x,y,z]) => gridToWorld(x,y,z));
     for(let i=0;i<points.length-1;i++){
@@ -2418,6 +2472,7 @@
 
   // 選択中の柱の着地位置に表示する「予告玉」(プレイヤー色で点滅)
   function updateGhostPiece(){
+    wake();
     // 既存の予告玉を消す
     if(ghostMesh){
       pieceGroup.remove(ghostMesh);
@@ -2447,6 +2502,7 @@
 
   // 選択中の柱全体を、半透明の縦シリンダーで見せる。リーチ等の戦略情報は出さず、操作対象だけを明確化する。
   function updateColumnHighlight(){
+    wake();
     if(columnHighlightMesh){
       scene.remove(columnHighlightMesh);
       columnHighlightMesh.geometry.dispose();
@@ -2487,6 +2543,7 @@
   }
 
   function setLastMoveHighlight(move){
+    wake();
     clearLastMoveHighlight();
     lastMove = move ? {x:move.x, y:move.y, z:move.z, player:move.player} : null;
     if(!lastMove) return;
@@ -2669,6 +2726,7 @@
 
   // 勝利ラインの表示と勝利玉の強調を解除する（undoや再開時に使う）
   function clearWinHighlight(){
+    wake();
     while(winLineGroup.children.length){
       const c = winLineGroup.children[0];
       winLineGroup.remove(c);
@@ -2708,6 +2766,7 @@
   }
 
   function undoOneMove(){
+    wake();
     pendingEval = null; // 着地後の判定待ちだった場合はキャンセル（巻き戻すため判定不要）
     const last = moveHistory.pop();
     const {x, y, z} = last;
